@@ -1,0 +1,35 @@
+! Title: YouTube distractions
+! Description: Hide recommendations, Shorts and other distractions on YouTube (desktop + mobile web)
+! Expires: 1 day
+! Homepage: https://github.com/joereinhard/dotfiles/tree/main/ublock
+
+! ===== Desktop (www.youtube.com) =====
+
+! Home page feed
+www.youtube.com##ytd-browse[page-subtype="home"] ytd-rich-grid-renderer
+
+! Recommendations beside the video you're watching
+www.youtube.com##ytd-watch-next-secondary-results-renderer
+
+! End-of-video suggestion grid and cards
+www.youtube.com##.ytp-endscreen-content
+www.youtube.com##.ytp-ce-element
+
+! Shorts shelves and Shorts link in the sidebar
+www.youtube.com##ytd-reel-shelf-renderer
+www.youtube.com##ytd-rich-section-renderer
+www.youtube.com##ytd-guide-entry-renderer:has(a[title="Shorts"])
+www.youtube.com##ytd-mini-guide-entry-renderer:has(a[title="Shorts"])
+
+! ===== Mobile (m.youtube.com) =====
+! Selectors differ from desktop; verify with the element picker if one stops working.
+
+! Home page feed
+m.youtube.com##ytm-browse ytm-rich-grid-renderer
+
+! Recommendations below the video you're watching
+m.youtube.com##ytm-item-section-renderer[section-identifier="related-items"]
+
+! Shorts shelves and Shorts tab
+m.youtube.com##ytm-reel-shelf-renderer
+m.youtube.com##ytm-pivot-bar-item-renderer:has(.pivot-shorts)
