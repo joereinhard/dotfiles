@@ -1,0 +1,6 @@
+[user]
+	name = Joe Reinhard
+
+# Machine-specific settings (e.g. user.email) live outside the repo
+[include]
+	path = ~/.gitconfig.local
