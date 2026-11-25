@@ -24,8 +24,8 @@ www.youtube.com##ytd-mini-guide-entry-renderer:has(a[title="Shorts"])
 ! ===== Mobile (m.youtube.com) =====
 ! Selectors differ from desktop; verify with the element picker if one stops working.
 
-! Home page feed
-m.youtube.com##ytm-browse ytm-rich-grid-renderer
+! Home page feed only. Channel pages reuse ytm-browse and the same grid, so match the path ("/" with an optional query string)
+m.youtube.com##:matches-path(/^\/(\?|$)/) ytm-browse ytm-rich-grid-renderer
 
 ! Recommendations below the video you're watching
 m.youtube.com##ytm-item-section-renderer[section-identifier="related-items"]
