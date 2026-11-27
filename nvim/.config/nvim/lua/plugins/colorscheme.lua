@@ -15,6 +15,8 @@ return {
       vim.cmd("colorscheme catppuccin")
 
       vim.api.nvim_create_autocmd("FileType", {
+        -- nested: let ColorScheme fire so lualine and no-neck-pain follow the switch
+        nested = true,
         pattern = { "markdown", "text" },
         callback = function()
           vim.cmd("Catppuccin latte")
@@ -22,10 +24,14 @@ return {
       })
 
       vim.api.nvim_create_autocmd("FileType", {
+        nested = true,
         pattern = "*",
-        callback = function()
-          local ft = vim.bo.filetype
-          local bt = vim.bo.buftype
+        callback = function(args)
+          local ft = vim.bo[args.buf].filetype
+          local bt = vim.bo[args.buf].buftype
+          -- no-neck-pain's margin buffers can trigger this before their
+          -- buftype is set, so skip them explicitly
+          if ft == "no-neck-pain" then return end
           if ft ~= "markdown" and ft ~= "text" and bt == "" then
             vim.cmd("Catppuccin macchiato")
           end
