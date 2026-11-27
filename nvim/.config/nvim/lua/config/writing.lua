@@ -1,0 +1,337 @@
+-- Writing sessions, logged per project in writing-log.md.
+--
+-- :WritingStart starts a session for the current file's project. The type
+-- is "manuscript" for prose files (`display: prose`, see config/prose.lua)
+-- and "notes" for other markdown. The session covers every markdown file
+-- of that type in the project. :WritingEnd ends it, as does closing the
+-- last of its files or quitting Neovim. :WritingStatus shows how it's going.
+--
+-- A project is the folder holding writing-log.md: the nearest one above
+-- the file. Without one, :WritingStart asks for the project folder and
+-- creates the log there. The log has a `## YYYY-MM-DD` heading per day and
+-- a table row per session, added when the session starts and rewritten
+-- every minute until it ends (End shows … while it runs).
+--
+-- Words: net change across the session's files, from each file's count
+-- when first opened during the session. Front matter, HTML comments and
+-- markup-only tokens (#, -, ***) aren't words.
+local M = {}
+
+local LOG_NAME = "writing-log.md"
+local UPDATE_INTERVAL = 60 * 1000 -- ms between log rewrites
+
+local HEADER = {
+  "| Start | End   | Type       | Words | Time |",
+  "|-------|-------|------------|------:|-----:|",
+}
+
+-- The running session, or nil:
+-- { root, log, type, date, start, start_hm, files = { [path] = { base, last } }, timer }
+local session
+
+local prose = require("config.prose")
+
+--- Words in a buffer, ignoring front matter, comments and markup.
+function M.count_words(buf)
+  local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+  local _, last = prose.frontmatter_range(buf)
+  local text = table.concat(lines, "\n", last and last + 1 or 1)
+  text = text:gsub("<!%-%-.-%-%->", " ")
+  local count = 0
+  for token in text:gmatch("%S+") do
+    -- a letter or digit (or any non-ASCII byte, for accented letters)
+    if token:find("[%w\128-\255]") then count = count + 1 end
+  end
+  return count
+end
+
+local function buf_path(buf)
+  local name = vim.api.nvim_buf_get_name(buf)
+  return name ~= "" and vim.fs.normalize(name) or nil
+end
+
+local function buf_type(buf)
+  return prose.detect(buf) and "manuscript" or "notes"
+end
+
+--- Whether the buffer is one of the running session's files.
+local function in_session(buf)
+  if not session or not vim.api.nvim_buf_is_valid(buf) then return false end
+  if vim.bo[buf].filetype ~= "markdown" or vim.bo[buf].buftype ~= "" then return false end
+  local path = buf_path(buf)
+  return path ~= nil and path ~= session.log
+    and vim.startswith(path, session.root .. "/")
+    and buf_type(buf) == session.type
+end
+
+--- Start counting a session file, if it isn't counted yet.
+local function track(buf)
+  if not in_session(buf) then return end
+  local path = buf_path(buf)
+  if session.files[path] then return end
+  local words = M.count_words(buf)
+  session.files[path] = { base = words, last = words }
+end
+
+local function words_written()
+  local total = 0
+  for path, file in pairs(session.files) do
+    local buf = vim.fn.bufnr(path)
+    if buf ~= -1 and vim.api.nvim_buf_is_loaded(buf) then
+      file.last = M.count_words(buf)
+    end
+    total = total + file.last - file.base
+  end
+  return total
+end
+
+--- Seconds of writing time so far.
+local function active_seconds()
+  return os.time() - session.start
+end
+
+local function format_time(seconds)
+  local minutes = math.floor(seconds / 60)
+  return string.format("%d:%02d", math.floor(minutes / 60), minutes % 60)
+end
+
+local function format_words(words)
+  return (words >= 0 and "+" or "") .. words
+end
+
+--- Pad to a display width (string.format counts bytes, and … is 3 bytes)
+local function pad(text, width, right)
+  local fill = string.rep(" ", math.max(0, width - vim.fn.strdisplaywidth(text)))
+  return right and fill .. text or text .. fill
+end
+
+--- Start of a session's row, enough to find it again: "| 09:14 | …     | notes      |"
+local function row_prefix(start_hm, end_hm, type)
+  return "| " .. pad(start_hm, 5) .. " | " .. pad(end_hm, 5) .. " | " .. pad(type, 10) .. " |"
+end
+
+local function format_row(start_hm, end_hm, type, words, seconds)
+  return row_prefix(start_hm, end_hm, type)
+    .. " " .. pad(format_words(words), 5, true) .. " | " .. pad(format_time(seconds), 4, true) .. " |"
+end
+
+-- The log file -------------------------------------------------------------
+
+local function read_log(path)
+  local ok, lines = pcall(vim.fn.readfile, path)
+  return ok and lines or {}
+end
+
+local function write_log(path, lines)
+  vim.fn.writefile(lines, path)
+  -- Reload it if it's open in a buffer
+  local buf = vim.fn.bufnr(path)
+  if buf ~= -1 and vim.api.nvim_buf_is_loaded(buf) then
+    vim.cmd.checktime(buf)
+  end
+end
+
+--- Line index of the `## date` heading, or nil.
+local function find_day(lines, date)
+  for i, line in ipairs(lines) do
+    if line == "## " .. date then return i end
+  end
+end
+
+--- Line index of this session's row, or nil.
+local function find_row(lines)
+  local day = find_day(lines, session.date)
+  if not day then return nil end
+  local prefix = row_prefix(session.start_hm, "…", session.type)
+  for i = day + 1, #lines do
+    if lines[i]:match("^## ") then break end
+    if vim.startswith(lines[i], prefix) then return i end
+  end
+end
+
+--- Add a row for the session under today's heading (made if missing).
+local function add_row(row)
+  local lines = read_log(session.log)
+  local day = find_day(lines, session.date)
+  if not day then
+    while #lines > 0 and lines[#lines] == "" do table.remove(lines) end
+    vim.list_extend(lines, { "", "## " .. session.date, "", HEADER[1], HEADER[2], row })
+  else
+    -- After the last table line of that day
+    local at = day
+    for i = day + 1, #lines do
+      if lines[i]:match("^## ") then break end
+      if lines[i]:match("^|") then at = i end
+    end
+    if at == day then
+      table.insert(lines, day + 1, "")
+      table.insert(lines, day + 2, HEADER[1])
+      table.insert(lines, day + 3, HEADER[2])
+      at = day + 3
+    end
+    table.insert(lines, at + 1, row)
+  end
+  write_log(session.log, lines)
+end
+
+--- Rewrite the session's row with the current totals.
+local function update_row(end_hm)
+  local lines = read_log(session.log)
+  local row = format_row(session.start_hm, end_hm or "…", session.type, words_written(), active_seconds())
+  local i = find_row(lines)
+  if i then
+    lines[i] = row
+    write_log(session.log, lines)
+  else
+    -- The row was removed by hand; add it back
+    add_row(row)
+  end
+end
+
+-- Sessions -----------------------------------------------------------------
+
+--- Folder above `path` holding a writing log, or nil.
+local function find_root(path)
+  local log = vim.fs.find(LOG_NAME, { upward = true, path = vim.fs.dirname(path) })[1]
+  return log and vim.fs.dirname(log)
+end
+
+local function begin(buf, root)
+  root = vim.fs.normalize(root)
+  local log = root .. "/" .. LOG_NAME
+  if not vim.uv.fs_stat(log) then
+    vim.fn.mkdir(root, "p")
+    vim.fn.writefile({ "# Writing log" }, log)
+  end
+  local now = os.time()
+  session = {
+    root = root,
+    log = log,
+    type = buf_type(buf),
+    date = os.date("%Y-%m-%d", now),
+    start = now,
+    start_hm = os.date("%H:%M", now),
+    files = {},
+  }
+  for _, b in ipairs(vim.api.nvim_list_bufs()) do
+    if vim.api.nvim_buf_is_loaded(b) then track(b) end
+  end
+  add_row(format_row(session.start_hm, "…", session.type, 0, 0))
+
+  session.timer = vim.uv.new_timer()
+  session.timer:start(UPDATE_INTERVAL, UPDATE_INTERVAL, vim.schedule_wrap(function()
+    if session then update_row() end
+  end))
+  vim.notify(string.format("Writing session started: %s (%s)",
+    session.type, vim.fs.basename(root)))
+end
+
+function M.start()
+  if session then
+    vim.notify("A " .. session.type .. " session is already running (:WritingEnd ends it)",
+      vim.log.levels.WARN)
+    return
+  end
+  local buf = vim.api.nvim_get_current_buf()
+  local path = buf_path(buf)
+  if vim.bo[buf].filetype ~= "markdown" or not path then
+    vim.notify("Start a writing session from a saved markdown file", vim.log.levels.WARN)
+    return
+  end
+  local root = find_root(path)
+  if root then return begin(buf, root) end
+
+  -- First session in this project: ask where the project starts
+  local default = vim.fs.root(buf, { ".marksman.toml", ".git" }) or vim.fs.dirname(path)
+  vim.ui.input({
+    prompt = "New writing project folder: ",
+    default = vim.fn.fnamemodify(default, ":~") .. "/",
+    completion = "dir",
+  }, function(folder)
+    if not folder or vim.trim(folder) == "" then return end
+    root = vim.fn.fnamemodify(vim.fn.expand(vim.trim(folder)), ":p"):gsub("/$", "")
+    if not vim.startswith(path, root .. "/") then
+      vim.notify("The file isn't inside " .. folder, vim.log.levels.WARN)
+      return
+    end
+    begin(buf, root)
+  end)
+end
+
+function M.stop()
+  if not session then
+    vim.notify("No writing session running", vim.log.levels.WARN)
+    return
+  end
+  session.timer:stop()
+  session.timer:close()
+  local words, seconds = words_written(), active_seconds()
+  update_row(os.date("%H:%M"))
+  vim.notify(string.format("Writing session ended: %s words, %s", format_words(words), format_time(seconds)))
+  session = nil
+end
+
+function M.status()
+  if not session then return nil end
+  return { type = session.type, root = session.root, words = words_written(), seconds = active_seconds() }
+end
+
+--- Short status text, e.g. "✎ 0:23 +412" ("" without a session).
+function M.statusline()
+  if not session then return "" end
+  return "✎ " .. format_time(active_seconds()) .. " " .. format_words(words_written())
+end
+
+-- Autocmds and commands ----------------------------------------------------
+
+local group = vim.api.nvim_create_augroup("Writing", { clear = true })
+
+-- Count files as they're opened or become prose/not prose
+vim.api.nvim_create_autocmd({ "BufEnter", "BufWinEnter" }, {
+  group = group,
+  callback = function(args) if session then track(args.buf) end end,
+})
+vim.api.nvim_create_autocmd("User", {
+  group = group,
+  pattern = "ProseChanged",
+  callback = function(args) if session then track(args.data.buf) end end,
+})
+
+-- Closing the last session file ends the session. Its count is kept first.
+vim.api.nvim_create_autocmd("BufUnload", {
+  group = group,
+  callback = function(args)
+    if not session then return end
+    local path = buf_path(args.buf)
+    local file = path and session.files[path]
+    if not file then return end
+    file.last = M.count_words(args.buf)
+    vim.schedule(function()
+      if not session then return end
+      for p in pairs(session.files) do
+        local b = vim.fn.bufnr(p)
+        if b ~= -1 and vim.api.nvim_buf_is_loaded(b) then return end
+      end
+      M.stop()
+    end)
+  end,
+})
+
+vim.api.nvim_create_autocmd("VimLeavePre", {
+  group = group,
+  callback = function() if session then M.stop() end end,
+})
+
+vim.api.nvim_create_user_command("WritingStart", M.start, { desc = "Start a writing session" })
+vim.api.nvim_create_user_command("WritingEnd", M.stop, { desc = "End the writing session" })
+vim.api.nvim_create_user_command("WritingStatus", function()
+  local s = M.status()
+  if not s then
+    vim.notify("No writing session running")
+    return
+  end
+  vim.notify(string.format("%s session (%s): %s words, %s",
+    s.type, vim.fs.basename(s.root), format_words(s.words), format_time(s.seconds)))
+end, { desc = "Show the writing session" })
+
+return M
