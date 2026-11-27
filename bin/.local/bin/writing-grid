@@ -10,7 +10,8 @@ per session. Any session on a day fills that day's square.
                               (up to 3 folder levels down)
     writing-grid PATH         the same, from PATH
     writing-grid --projects   one grid per project
-    writing-grid --weeks 26   fewer weeks (default: as many as fit, up to 53)
+    writing-grid --weeks 26   the last 26 weeks (default: from the month of
+                              the first session, up to as many weeks as fit)
 """
 
 import argparse
@@ -92,21 +93,37 @@ def streaks(active: set[dt.date], today: dt.date) -> tuple[int, int]:
     return current, longest
 
 
-def grid(days: dict[dt.date, int], weeks: int, today: dt.date) -> list[str]:
+def monday_of(day: dt.date) -> dt.date:
+    return day - dt.timedelta(days=day.weekday())
+
+
+def first_day(all_days: list[dict[dt.date, int]], today: dt.date, weeks: int | None, fit: int) -> dt.date:
+    """First day to show: the start of the month with the earliest activity
+    (but no more weeks than fit), or `weeks` weeks back if given."""
+    this_monday = monday_of(today)
+    if weeks:
+        return this_monday - dt.timedelta(weeks=weeks - 1)
+    active = [d for days in all_days for d, n in days.items() if n and d <= today]
+    month_start = min(active, default=today).replace(day=1)
+    return max(month_start, this_monday - dt.timedelta(weeks=fit - 1))
+
+
+def grid(days: dict[dt.date, int], first: dt.date, today: dt.date) -> list[str]:
     """Rows of the grid: month labels, then Monday to Sunday."""
-    this_monday = today - dt.timedelta(days=today.weekday())
-    first_monday = this_monday - dt.timedelta(weeks=weeks - 1)
+    first_monday = monday_of(first)
+    weeks = (monday_of(today) - first_monday).days // 7 + 1
     mondays = [first_monday + dt.timedelta(weeks=w) for w in range(weeks)]
 
-    # Month name above the first week starting in that month
+    # Month name above the first week starting in that month (or the first shown)
     months = [" "] * (weeks * 2)
     last_month = None
     for w, monday in enumerate(mondays):
-        if monday.month != last_month:
-            name = monday.strftime("%b")
+        label_day = max(monday, first)
+        if label_day.month != last_month:
+            name = label_day.strftime("%b")
             if w * 2 + len(name) <= len(months) and all(c == " " for c in months[w * 2:w * 2 + len(name) + 1]):
                 months[w * 2:w * 2 + len(name)] = name
-            last_month = monday.month
+            last_month = label_day.month
     rows = ["    " + DIM.format("".join(months).rstrip())]
 
     labels = ["Mon", "", "Wed", "", "Fri", "", ""]
@@ -114,7 +131,7 @@ def grid(days: dict[dt.date, int], weeks: int, today: dt.date) -> list[str]:
         cells = []
         for monday in mondays:
             day = monday + dt.timedelta(days=weekday)
-            if day > today:
+            if day < first or day > today:
                 cells.append(" ")
             else:
                 cells.append(FILLED if days.get(day) else EMPTY)
@@ -122,14 +139,14 @@ def grid(days: dict[dt.date, int], weeks: int, today: dt.date) -> list[str]:
     return rows
 
 
-def summary(days: dict[dt.date, int], weeks: int, today: dt.date) -> str:
+def summary(days: dict[dt.date, int], first: dt.date, today: dt.date) -> str:
     active = {d for d, n in days.items() if n}
-    shown_from = today - dt.timedelta(days=today.weekday(), weeks=weeks - 1)
-    shown = sum(1 for d in active if shown_from <= d <= today)
+    shown = sum(1 for d in active if first <= d <= today)
+    since = first.strftime("%b %-d" if first.year == today.year else "%b %-d, %Y")
     current, longest = streaks(active, today)
     sessions = sum(days.values())
     parts = [
-        f"{shown} active days in the last {weeks} weeks",
+        f"{shown} active day{'s' if shown != 1 else ''} since {since}",
         f"current streak {current} day{'s' if current != 1 else ''}",
         f"longest {longest}",
         f"{sessions} session{'s' if sessions != 1 else ''} in all",
@@ -137,11 +154,11 @@ def summary(days: dict[dt.date, int], weeks: int, today: dt.date) -> str:
     return "    " + " · ".join(parts)
 
 
-def show(title: str, days: dict[dt.date, int], weeks: int, today: dt.date) -> None:
+def show(title: str, days: dict[dt.date, int], first: dt.date, today: dt.date) -> None:
     print(BOLD.format(title))
-    for row in grid(days, weeks, today):
+    for row in grid(days, first, today):
         print(row)
-    print(summary(days, weeks, today))
+    print(summary(days, first, today))
 
 
 def main() -> int:
@@ -149,7 +166,9 @@ def main() -> int:
         description="Show writing activity from writing-log.md files as a grid.")
     parser.add_argument("path", nargs="?", default=".", help="project or folder of projects")
     parser.add_argument("--projects", action="store_true", help="one grid per project")
-    parser.add_argument("--weeks", type=int, help="weeks to show (default: as many as fit, up to 53)")
+    parser.add_argument("--weeks", type=int,
+                        help="weeks to show (default: from the month of the first session, "
+                             "up to as many as fit, at most 53)")
     args = parser.parse_args()
 
     start = Path(args.path).expanduser().resolve()
@@ -159,18 +178,20 @@ def main() -> int:
         return 1
 
     width = shutil.get_terminal_size((80, 24)).columns
-    weeks = args.weeks or max(4, min(53, (width - 4) // 2))
+    fit = max(4, min(53, (width - 4) // 2))
     today = dt.date.today()
     projects = [(log.parent.name, read_days(log)) for log in logs]
+    # One start for all grids, so --projects grids line up
+    first = first_day([d for _, d in projects], today, args.weeks, fit)
 
     if args.projects or len(projects) == 1:
         for i, (name, days) in enumerate(projects):
             if i:
                 print()
-            show(name, days, weeks, today)
+            show(name, days, first, today)
     else:
         names = ", ".join(name for name, _ in projects)
-        show(f"{len(projects)} projects ({names})", merge([d for _, d in projects]), weeks, today)
+        show(f"{len(projects)} projects ({names})", merge([d for _, d in projects]), first, today)
     return 0
 
 
