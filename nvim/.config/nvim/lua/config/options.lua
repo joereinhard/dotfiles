@@ -20,3 +20,4 @@ vim.opt.incsearch = true
 vim.opt.hlsearch = true
 vim.opt.guicursor = "n-v-c:block-Cursor,i:ver25-Cursor"
 
+vim.opt.fillchars:append({ eob = " " }) -- hide ~ after the end of the buffer
