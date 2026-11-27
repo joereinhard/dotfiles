@@ -15,6 +15,9 @@ vim.opt.spell = true
 vim.opt.spelllang = "en_us"
 vim.opt.wrap = true
 vim.opt.linebreak = true
+-- Wrap only at spaces/tabs, not after punctuation, so a closing quote or
+-- bracket stays with its word (default also breaks after . , ! ? ; : - etc.)
+vim.opt.breakat = " \t"
 vim.opt.errorbells = false
 vim.opt.incsearch = true
 vim.opt.hlsearch = true
