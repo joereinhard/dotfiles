@@ -15,7 +15,20 @@
 -- Words: net change across the session's files, from each file's count
 -- when first opened during the session. Front matter, HTML comments and
 -- markup-only tokens (#, -, ***) aren't words.
+--
+-- Time: only active time counts. The clock pauses (the session goes on)
+-- when, in tmux, another window is shown, the tmux session isn't attached
+-- or the terminal app doesn't have focus (needs `focus-events on`); and
+-- after M.config.idle seconds without a keypress while Neovim is the
+-- active pane (typing in another pane of the same window keeps it running).
+-- Idle time isn't counted. Checked every M.config.tick seconds, and at once
+-- on focus changes and the first keypress after a pause.
 local M = {}
+
+M.config = {
+  tick = 15, -- seconds between checks
+  idle = 5 * 60, -- seconds without a keypress before pausing
+}
 
 local LOG_NAME = "writing-log.md"
 local UPDATE_INTERVAL = 60 * 1000 -- ms between log rewrites
@@ -26,8 +39,14 @@ local HEADER = {
 }
 
 -- The running session, or nil:
--- { root, log, type, date, start, start_hm, files = { [path] = { base, last } }, timer }
+-- { root, log, type, date, start, start_hm, files = { [path] = { base, last } },
+--   timer, clock, active_secs, last_tick, active, reason }
 local session
+
+-- Time of the last keypress in Neovim
+local last_activity = os.time()
+-- Whether the terminal has focus, from FocusGained/FocusLost (used outside tmux)
+local has_focus = true
 
 local prose = require("config.prose")
 
@@ -85,9 +104,72 @@ local function words_written()
   return total
 end
 
+-- The clock -----------------------------------------------------------------
+
 --- Seconds of writing time so far.
 local function active_seconds()
-  return os.time() - session.start
+  local running = session.active and math.max(0, os.time() - session.last_tick) or 0
+  return session.active_secs + running
+end
+
+--- Why the clock should be paused ("window", "detached", "unfocused" or
+--- "idle"), or nil if it should run. Calls back with the answer.
+local function pause_reason(callback)
+  local function idle() return os.time() - last_activity >= M.config.idle end
+  local pane = vim.env.TMUX_PANE
+  if not vim.env.TMUX or not pane then
+    if not has_focus then return callback("unfocused") end
+    return callback(idle() and "idle" or nil)
+  end
+  -- This pane's window and pane state, then the session's clients
+  local cmd = {
+    "tmux", "display-message", "-p", "-t", pane, "#{window_active} #{pane_active}",
+    ";", "list-clients", "-t", pane, "-F", "#{client_flags}",
+  }
+  vim.system(cmd, { text = true }, vim.schedule_wrap(function(result)
+    if result.code ~= 0 then return callback(nil) end
+    local lines = vim.split(vim.trim(result.stdout), "\n")
+    local window_active, pane_active = (lines[1] or ""):match("^(%d) (%d)$")
+    local attached, focused = false, false
+    for i = 2, #lines do
+      if lines[i]:find("attached") then attached = true end
+      if lines[i]:find("focused") then focused = true end
+    end
+    if not attached then return callback("detached") end
+    if window_active ~= "1" then return callback("window") end
+    if not focused then return callback("unfocused") end
+    if pane_active == "1" and idle() then return callback("idle") end
+    callback(nil)
+  end))
+end
+
+--- Add the time since the last check if the clock was running. Going
+--- idle counts only up to the last keypress, taking back what earlier
+--- checks added since then (the clock ran all that time: resuming counts
+--- as activity, below).
+local function settle(reason)
+  local now = os.time()
+  if session.active then
+    local until_time = reason == "idle" and math.min(now, last_activity) or now
+    session.active_secs = math.max(0, session.active_secs + until_time - session.last_tick)
+  elseif reason == nil then
+    last_activity = math.max(last_activity, now)
+  end
+  session.last_tick = now
+  session.active = reason == nil
+  session.reason = reason
+end
+
+--- Check whether the clock should run, and update it.
+local function tick()
+  if not session or session.checking then return end
+  session.checking = true
+  local this = session
+  pause_reason(function(reason)
+    this.checking = false
+    if session ~= this then return end
+    settle(reason)
+  end)
 end
 
 local function format_time(seconds)
@@ -212,12 +294,18 @@ local function begin(buf, root)
     start = now,
     start_hm = os.date("%H:%M", now),
     files = {},
+    active_secs = 0,
+    last_tick = now,
+    active = true,
   }
+  last_activity = now
   for _, b in ipairs(vim.api.nvim_list_bufs()) do
     if vim.api.nvim_buf_is_loaded(b) then track(b) end
   end
   add_row(format_row(session.start_hm, "…", session.type, 0, 0))
 
+  session.clock = vim.uv.new_timer()
+  session.clock:start(0, M.config.tick * 1000, vim.schedule_wrap(tick))
   session.timer = vim.uv.new_timer()
   session.timer:start(UPDATE_INTERVAL, UPDATE_INTERVAL, vim.schedule_wrap(function()
     if session then update_row() end
@@ -263,8 +351,13 @@ function M.stop()
     vim.notify("No writing session running", vim.log.levels.WARN)
     return
   end
-  session.timer:stop()
-  session.timer:close()
+  for _, timer in ipairs({ session.timer, session.clock }) do
+    timer:stop()
+    timer:close()
+  end
+  -- Count the time since the last check, by the last known state
+  settle(session.active and (os.time() - last_activity >= M.config.idle and "idle" or nil)
+    or session.reason)
   local words, seconds = words_written(), active_seconds()
   update_row(os.date("%H:%M"))
   vim.notify(string.format("Writing session ended: %s words, %s", format_words(words), format_time(seconds)))
@@ -273,13 +366,21 @@ end
 
 function M.status()
   if not session then return nil end
-  return { type = session.type, root = session.root, words = words_written(), seconds = active_seconds() }
+  return {
+    type = session.type,
+    root = session.root,
+    words = words_written(),
+    seconds = active_seconds(),
+    paused = session.reason,
+  }
 end
 
---- Short status text, e.g. "✎ 0:23 +412" ("" without a session).
+--- Short status text, e.g. "✎ 0:23 +412", "⏸ 0:23 +412" while paused
+--- ("" without a session).
 function M.statusline()
   if not session then return "" end
-  return "✎ " .. format_time(active_seconds()) .. " " .. format_words(words_written())
+  local icon = session.active and "✎" or "⏸"
+  return icon .. " " .. format_time(active_seconds()) .. " " .. format_words(words_written())
 end
 
 -- Autocmds and commands ----------------------------------------------------
@@ -317,6 +418,23 @@ vim.api.nvim_create_autocmd("BufUnload", {
   end,
 })
 
+-- Keypresses keep the clock going; the first one after a pause restarts it
+vim.on_key(function()
+  last_activity = os.time()
+  if session and not session.active then vim.schedule(tick) end
+end, vim.api.nvim_create_namespace("writing_activity"))
+
+-- Focus changes: check at once (in tmux these also fire on switching panes,
+-- which tmux's state then sorts out). Coming back counts as activity.
+vim.api.nvim_create_autocmd({ "FocusGained", "FocusLost" }, {
+  group = group,
+  callback = function(args)
+    has_focus = args.event == "FocusGained"
+    if has_focus then last_activity = os.time() end
+    tick()
+  end,
+})
+
 vim.api.nvim_create_autocmd("VimLeavePre", {
   group = group,
   callback = function() if session then M.stop() end end,
@@ -330,8 +448,9 @@ vim.api.nvim_create_user_command("WritingStatus", function()
     vim.notify("No writing session running")
     return
   end
-  vim.notify(string.format("%s session (%s): %s words, %s",
-    s.type, vim.fs.basename(s.root), format_words(s.words), format_time(s.seconds)))
+  vim.notify(string.format("%s session (%s): %s words, %s%s",
+    s.type, vim.fs.basename(s.root), format_words(s.words), format_time(s.seconds),
+    s.paused and " (paused: " .. s.paused .. ")" or ""))
 end, { desc = "Show the writing session" })
 
 return M
