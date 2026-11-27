@@ -1,0 +1,178 @@
+#!/usr/bin/env python3
+"""Show writing activity as a GitHub-style grid.
+
+Reads the writing-log.md files kept by Neovim's writing sessions (nvim
+config/writing.lua): a `## YYYY-MM-DD` heading per day with a table row
+per session. Any session on a day fills that day's square.
+
+    writing-grid              this project (a writing-log.md above here),
+                              or every project below here combined
+                              (up to 3 folder levels down)
+    writing-grid PATH         the same, from PATH
+    writing-grid --projects   one grid per project
+    writing-grid --weeks 26   fewer weeks (default: as many as fit, up to 53)
+"""
+
+import argparse
+import datetime as dt
+import os
+import re
+import shutil
+import sys
+from pathlib import Path
+
+LOG_NAME = "writing-log.md"
+SKIP_DIRS = {"node_modules", "__pycache__", "Library"}
+MAX_DEPTH = 3  # folder levels searched below the starting folder
+DAY_RE = re.compile(r"^## (\d{4}-\d{2}-\d{2})\s*$")
+# A session row: starts with a time, e.g. "| 09:14 | 10:02 | notes | ..."
+ROW_RE = re.compile(r"^\|\s*\d{1,2}:\d{2}\s*\|")
+
+COLOR = sys.stdout.isatty() and "NO_COLOR" not in os.environ
+FILLED = "\033[38;5;35m■\033[0m" if COLOR else "■"
+EMPTY = "\033[38;5;245m·\033[0m" if COLOR else "·"
+DIM = "\033[2m{}\033[0m" if COLOR else "{}"
+BOLD = "\033[1m{}\033[0m" if COLOR else "{}"
+
+
+def find_logs(start: Path) -> list[Path]:
+    """The project log above `start`, or else every log below it (up to
+    MAX_DEPTH levels down)."""
+    for folder in [start, *start.parents]:
+        log = folder / LOG_NAME
+        if log.is_file():
+            return [log]
+    logs = []
+    for folder, dirs, files in os.walk(start):
+        depth = len(Path(folder).relative_to(start).parts)
+        dirs[:] = [] if depth >= MAX_DEPTH else sorted(
+            d for d in dirs if not d.startswith(".") and d not in SKIP_DIRS)
+        if LOG_NAME in files:
+            logs.append(Path(folder) / LOG_NAME)
+    return logs
+
+
+def read_days(log: Path) -> dict[dt.date, int]:
+    """Sessions per day in a log."""
+    days: dict[dt.date, int] = {}
+    day = None
+    for line in log.read_text(encoding="utf-8").splitlines():
+        heading = DAY_RE.match(line)
+        if heading:
+            try:
+                day = dt.date.fromisoformat(heading.group(1))
+            except ValueError:
+                day = None
+        elif day and ROW_RE.match(line):
+            days[day] = days.get(day, 0) + 1
+    return days
+
+
+def merge(all_days: list[dict[dt.date, int]]) -> dict[dt.date, int]:
+    merged: dict[dt.date, int] = {}
+    for days in all_days:
+        for day, count in days.items():
+            merged[day] = merged.get(day, 0) + count
+    return merged
+
+
+def streaks(active: set[dt.date], today: dt.date) -> tuple[int, int]:
+    """Current streak (today may still be empty) and longest streak."""
+    current = 0
+    day = today if today in active else today - dt.timedelta(days=1)
+    while day in active:
+        current += 1
+        day -= dt.timedelta(days=1)
+    longest = run = 0
+    previous = None
+    for day in sorted(active):
+        run = run + 1 if previous and day - previous == dt.timedelta(days=1) else 1
+        longest = max(longest, run)
+        previous = day
+    return current, longest
+
+
+def grid(days: dict[dt.date, int], weeks: int, today: dt.date) -> list[str]:
+    """Rows of the grid: month labels, then Monday to Sunday."""
+    this_monday = today - dt.timedelta(days=today.weekday())
+    first_monday = this_monday - dt.timedelta(weeks=weeks - 1)
+    mondays = [first_monday + dt.timedelta(weeks=w) for w in range(weeks)]
+
+    # Month name above the first week starting in that month
+    months = [" "] * (weeks * 2)
+    last_month = None
+    for w, monday in enumerate(mondays):
+        if monday.month != last_month:
+            name = monday.strftime("%b")
+            if w * 2 + len(name) <= len(months) and all(c == " " for c in months[w * 2:w * 2 + len(name) + 1]):
+                months[w * 2:w * 2 + len(name)] = name
+            last_month = monday.month
+    rows = ["    " + DIM.format("".join(months).rstrip())]
+
+    labels = ["Mon", "", "Wed", "", "Fri", "", ""]
+    for weekday in range(7):
+        cells = []
+        for monday in mondays:
+            day = monday + dt.timedelta(days=weekday)
+            if day > today:
+                cells.append(" ")
+            else:
+                cells.append(FILLED if days.get(day) else EMPTY)
+        rows.append(DIM.format(f"{labels[weekday]:<3}") + " " + " ".join(cells))
+    return rows
+
+
+def summary(days: dict[dt.date, int], weeks: int, today: dt.date) -> str:
+    active = {d for d, n in days.items() if n}
+    shown_from = today - dt.timedelta(days=today.weekday(), weeks=weeks - 1)
+    shown = sum(1 for d in active if shown_from <= d <= today)
+    current, longest = streaks(active, today)
+    sessions = sum(days.values())
+    parts = [
+        f"{shown} active days in the last {weeks} weeks",
+        f"current streak {current} day{'s' if current != 1 else ''}",
+        f"longest {longest}",
+        f"{sessions} session{'s' if sessions != 1 else ''} in all",
+    ]
+    return "    " + " · ".join(parts)
+
+
+def show(title: str, days: dict[dt.date, int], weeks: int, today: dt.date) -> None:
+    print(BOLD.format(title))
+    for row in grid(days, weeks, today):
+        print(row)
+    print(summary(days, weeks, today))
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Show writing activity from writing-log.md files as a grid.")
+    parser.add_argument("path", nargs="?", default=".", help="project or folder of projects")
+    parser.add_argument("--projects", action="store_true", help="one grid per project")
+    parser.add_argument("--weeks", type=int, help="weeks to show (default: as many as fit, up to 53)")
+    args = parser.parse_args()
+
+    start = Path(args.path).expanduser().resolve()
+    logs = find_logs(start)
+    if not logs:
+        print(f"No {LOG_NAME} found above or below {start}", file=sys.stderr)
+        return 1
+
+    width = shutil.get_terminal_size((80, 24)).columns
+    weeks = args.weeks or max(4, min(53, (width - 4) // 2))
+    today = dt.date.today()
+    projects = [(log.parent.name, read_days(log)) for log in logs]
+
+    if args.projects or len(projects) == 1:
+        for i, (name, days) in enumerate(projects):
+            if i:
+                print()
+            show(name, days, weeks, today)
+    else:
+        names = ", ".join(name for name, _ in projects)
+        show(f"{len(projects)} projects ({names})", merge([d for _, d in projects]), weeks, today)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
