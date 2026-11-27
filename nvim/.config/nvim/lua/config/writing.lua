@@ -50,8 +50,14 @@ local has_focus = true
 
 local prose = require("config.prose")
 
+-- Word counts by buffer, kept until the buffer changes: { [buf] = { tick, count } }
+local count_cache = {}
+
 --- Words in a buffer, ignoring front matter, comments and markup.
 function M.count_words(buf)
+  local tick = vim.api.nvim_buf_get_changedtick(buf)
+  local cached = count_cache[buf]
+  if cached and cached.tick == tick then return cached.count end
   local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
   local _, last = prose.frontmatter_range(buf)
   local text = table.concat(lines, "\n", last and last + 1 or 1)
@@ -61,6 +67,7 @@ function M.count_words(buf)
     -- a letter or digit (or any non-ASCII byte, for accented letters)
     if token:find("[%w\128-\255]") then count = count + 1 end
   end
+  count_cache[buf] = { tick = tick, count = count }
   return count
 end
 
@@ -407,6 +414,7 @@ vim.api.nvim_create_autocmd("BufUnload", {
     local file = path and session.files[path]
     if not file then return end
     file.last = M.count_words(args.buf)
+    count_cache[args.buf] = nil
     vim.schedule(function()
       if not session then return end
       for p in pairs(session.files) do

@@ -16,6 +16,12 @@ return {
         return ""
       end
 
+      -- Running writing session (config/writing.lua): "✎ 0:23 +412", ⏸ while paused
+      local function writing_session()
+        local ok, writing = pcall(require, "config.writing")
+        return ok and writing.statusline() or ""
+      end
+
       -- With margins on, the middle of the bar takes the margin colour
       local function build_theme(name)
         local theme = vim.deepcopy(require("lualine.themes." .. name))
@@ -47,7 +53,7 @@ return {
             lualine_a = { "mode" },
             lualine_b = { "branch", "diff", "diagnostics" },
             lualine_c = { { "filename", path = 1 } },
-            lualine_x = { word_count, "filetype" },
+            lualine_x = { writing_session, word_count, "filetype" },
             lualine_y = { "progress" },
             lualine_z = { "location" },
           },
