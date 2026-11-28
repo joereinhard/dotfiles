@@ -16,9 +16,9 @@ return {
         return ""
       end
 
-      -- Running writing session (config/writing.lua): "✎ 0:23 +412", ⏸ while paused
+      -- Running writing session (the writing plugin): "✎ 0:23 +412", ⏸ while paused
       local function writing_session()
-        local ok, writing = pcall(require, "config.writing")
+        local ok, writing = pcall(require, "writing")
         return ok and writing.statusline() or ""
       end
 

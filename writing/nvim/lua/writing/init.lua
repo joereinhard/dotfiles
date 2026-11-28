@@ -1,8 +1,11 @@
--- Writing sessions, logged per project in writing-log.md.
+-- Writing sessions, logged per project in writing-log.md (format: see
+-- FORMAT.md next to this plugin; `writing-log` shows and sets goals).
+--
+-- Setup: require("writing").setup(opts), opts as in M.config below.
 --
 -- :WritingStart starts a session for the current file's project. The type
--- is "manuscript" for prose files (`display: prose`, see config/prose.lua)
--- and "notes" for other markdown. The session covers every markdown file
+-- is "manuscript" for prose files (by default, front matter with
+-- `display: prose`; see config.is_manuscript) and "notes" for other markdown. The session covers every markdown file
 -- of that type in the project. :WritingEnd ends it, as does closing the
 -- last of its files or quitting Neovim. :WritingStatus shows how it's going.
 --
@@ -27,10 +30,35 @@
 -- on focus changes and the first keypress after a pause.
 local M = {}
 
+--- Last line (1-based) of YAML front matter at the top of `lines`, or nil.
+local function frontmatter_end(lines)
+  if lines[1] ~= "---" then return nil end
+  for i = 2, math.min(#lines, 50) do
+    if lines[i] == "---" or lines[i] == "..." then return i end
+  end
+  return nil
+end
+
+--- Default manuscript check: front matter with `display: prose`.
+local function display_prose(lines)
+  local last = frontmatter_end(lines)
+  for i = 2, (last or 1) - 1 do
+    local value = lines[i]:match("^display:%s*(.-)%s*$")
+    if value then return value:gsub("^['\"](.*)['\"]$", "%1") == "prose" end
+  end
+  return false
+end
+
 M.config = {
   tick = 15, -- seconds between checks
   idle = 5 * 60, -- seconds without a keypress before pausing
+  -- Whether a markdown file (its first lines) is part of the manuscript
+  is_manuscript = display_prose,
 }
+
+local function is_manuscript(lines)
+  return M.config.is_manuscript(lines) == true
+end
 
 local LOG_NAME = "writing-log.md"
 local UPDATE_INTERVAL = 60 * 1000 -- ms between log rewrites
@@ -55,14 +83,12 @@ local last_activity = os.time()
 -- Whether the terminal has focus, from FocusGained/FocusLost (used outside tmux)
 local has_focus = true
 
-local prose = require("config.prose")
-
 -- Word counts by buffer, kept until the buffer changes: { [buf] = { tick, count } }
 local count_cache = {}
 
 --- Words in markdown lines, ignoring front matter, comments and markup.
 local function count_lines(lines)
-  local _, last = prose.frontmatter_range_of(lines)
+  local last = frontmatter_end(lines)
   local text = table.concat(lines, "\n", last and last + 1 or 1)
   text = text:gsub("<!%-%-.-%-%->", " ")
   local count = 0
@@ -97,7 +123,7 @@ local function project_total(root, type, log)
   local total = 0
   local function add_open(buf)
     local head = vim.api.nvim_buf_get_lines(buf, 0, 50, false)
-    if (prose.detect_lines(head) and "manuscript" or "notes") == type then
+    if (is_manuscript(head) and "manuscript" or "notes") == type then
       total = total + M.count_words(buf)
     end
   end
@@ -118,7 +144,7 @@ local function project_total(root, type, log)
           lines = ok and lines or {}
           cached = {
             mtime = mtime,
-            type = prose.detect_lines(lines) and "manuscript" or "notes",
+            type = is_manuscript(lines) and "manuscript" or "notes",
             count = count_lines(lines),
           }
           file_cache[path] = cached
@@ -143,7 +169,8 @@ local function buf_path(buf)
 end
 
 local function buf_type(buf)
-  return prose.detect(buf) and "manuscript" or "notes"
+  local head = vim.api.nvim_buf_get_lines(buf, 0, 50, false)
+  return is_manuscript(head) and "manuscript" or "notes"
 end
 
 --- Whether the buffer is one of the running session's files.
@@ -472,75 +499,80 @@ function M.statusline()
   return icon .. " " .. format_time(active_seconds()) .. " " .. format_words(words_written())
 end
 
--- Autocmds and commands ----------------------------------------------------
+-- Setup: autocmds and commands ---------------------------------------------
 
-local group = vim.api.nvim_create_augroup("Writing", { clear = true })
+function M.setup(opts)
+  M.config = vim.tbl_extend("force", M.config, opts or {})
 
--- Count files as they're opened or become prose/not prose
-vim.api.nvim_create_autocmd({ "BufEnter", "BufWinEnter" }, {
-  group = group,
-  callback = function(args) if session then track(args.buf) end end,
-})
-vim.api.nvim_create_autocmd("User", {
-  group = group,
-  pattern = "ProseChanged",
-  callback = function(args) if session then track(args.data.buf) end end,
-})
+  local group = vim.api.nvim_create_augroup("Writing", { clear = true })
 
--- Closing the last session file ends the session. Its count is kept first.
-vim.api.nvim_create_autocmd("BufUnload", {
-  group = group,
-  callback = function(args)
-    if not session then return end
-    local path = buf_path(args.buf)
-    local file = path and session.files[path]
-    if not file then return end
-    file.last = M.count_words(args.buf)
-    count_cache[args.buf] = nil
-    vim.schedule(function()
+  -- Count files as they're opened. A `User ProseChanged` event (data.buf)
+  -- also does, for a file that just became part of the manuscript.
+  vim.api.nvim_create_autocmd({ "BufEnter", "BufWinEnter" }, {
+    group = group,
+    callback = function(args) if session then track(args.buf) end end,
+  })
+  vim.api.nvim_create_autocmd("User", {
+    group = group,
+    pattern = "ProseChanged",
+    callback = function(args) if session then track(args.data.buf) end end,
+  })
+
+  -- Closing the last session file ends the session. Its count is kept first.
+  vim.api.nvim_create_autocmd("BufUnload", {
+    group = group,
+    callback = function(args)
       if not session then return end
-      for p in pairs(session.files) do
-        local b = vim.fn.bufnr(p)
-        if b ~= -1 and vim.api.nvim_buf_is_loaded(b) then return end
-      end
-      M.stop()
-    end)
-  end,
-})
+      local path = buf_path(args.buf)
+      local file = path and session.files[path]
+      if not file then return end
+      file.last = M.count_words(args.buf)
+      count_cache[args.buf] = nil
+      vim.schedule(function()
+        if not session then return end
+        for p in pairs(session.files) do
+          local b = vim.fn.bufnr(p)
+          if b ~= -1 and vim.api.nvim_buf_is_loaded(b) then return end
+        end
+        M.stop()
+      end)
+    end,
+  })
 
--- Keypresses keep the clock going; the first one after a pause restarts it
-vim.on_key(function()
-  last_activity = os.time()
-  if session and not session.active then vim.schedule(tick) end
-end, vim.api.nvim_create_namespace("writing_activity"))
+  -- Keypresses keep the clock going; the first one after a pause restarts it
+  vim.on_key(function()
+    last_activity = os.time()
+    if session and not session.active then vim.schedule(tick) end
+  end, vim.api.nvim_create_namespace("writing_activity"))
 
--- Focus changes: check at once (in tmux these also fire on switching panes,
--- which tmux's state then sorts out). Coming back counts as activity.
-vim.api.nvim_create_autocmd({ "FocusGained", "FocusLost" }, {
-  group = group,
-  callback = function(args)
-    has_focus = args.event == "FocusGained"
-    if has_focus then last_activity = os.time() end
-    tick()
-  end,
-})
+  -- Focus changes: check at once (in tmux these also fire on switching panes,
+  -- which tmux's state then sorts out). Coming back counts as activity.
+  vim.api.nvim_create_autocmd({ "FocusGained", "FocusLost" }, {
+    group = group,
+    callback = function(args)
+      has_focus = args.event == "FocusGained"
+      if has_focus then last_activity = os.time() end
+      tick()
+    end,
+  })
 
-vim.api.nvim_create_autocmd("VimLeavePre", {
-  group = group,
-  callback = function() if session then M.stop() end end,
-})
+  vim.api.nvim_create_autocmd("VimLeavePre", {
+    group = group,
+    callback = function() if session then M.stop() end end,
+  })
 
-vim.api.nvim_create_user_command("WritingStart", M.start, { desc = "Start a writing session" })
-vim.api.nvim_create_user_command("WritingEnd", M.stop, { desc = "End the writing session" })
-vim.api.nvim_create_user_command("WritingStatus", function()
-  local s = M.status()
-  if not s then
-    vim.notify("No writing session running")
-    return
-  end
-  vim.notify(string.format("%s session (%s): %s words, %s%s",
-    s.type, vim.fs.basename(s.root), format_words(s.words), format_time(s.seconds),
-    s.paused and " (paused: " .. s.paused .. ")" or ""))
-end, { desc = "Show the writing session" })
+  vim.api.nvim_create_user_command("WritingStart", M.start, { desc = "Start a writing session" })
+  vim.api.nvim_create_user_command("WritingEnd", M.stop, { desc = "End the writing session" })
+  vim.api.nvim_create_user_command("WritingStatus", function()
+    local s = M.status()
+    if not s then
+      vim.notify("No writing session running")
+      return
+    end
+    vim.notify(string.format("%s session (%s): %s words, %s%s",
+      s.type, vim.fs.basename(s.root), format_words(s.words), format_time(s.seconds),
+      s.paused and " (paused: " .. s.paused .. ")" or ""))
+  end, { desc = "Show the writing session" })
+end
 
 return M

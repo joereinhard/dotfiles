@@ -1,0 +1,10 @@
+# Only .local/bin is linked into ~; writing-log there is a symlink to
+# writing_log.py. The Neovim plugin is loaded from here by lazy.nvim
+# (nvim/.config/nvim/lua/plugins/writing.lua); the rest is docs and tests.
+^/nvim
+^/tests
+^/README\.md
+^/FORMAT\.md
+^/writing_log\.py
+__pycache__
+\.stow-local-ignore

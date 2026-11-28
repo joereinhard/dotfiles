@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Writing activity and goals, from the writing-log.md files kept by
-Neovim's writing sessions (nvim config/writing.lua).
+Neovim's writing sessions (the plugin in nvim/lua/writing; format: FORMAT.md).
 
 A log has a `## YYYY-MM-DD` heading per day with a table row per session
 (type, net words, active time, and the total words in the project's files
