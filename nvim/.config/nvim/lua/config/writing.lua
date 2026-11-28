@@ -13,8 +13,10 @@
 -- every minute until it ends (End shows … while it runs).
 --
 -- Words: net change across the session's files, from each file's count
--- when first opened during the session. Front matter, HTML comments and
--- markup-only tokens (#, -, ***) aren't words.
+-- when first opened during the session. Total: the words in all the
+-- project's files of the session's type (every prose file for manuscript,
+-- every other markdown file for notes), whether or not they were opened.
+-- Front matter, HTML comments and markup-only tokens (#, -, ***) aren't words.
 --
 -- Time: only active time counts. The clock pauses (the session goes on)
 -- when, in tmux, another window is shown, the tmux session isn't attached
@@ -34,6 +36,11 @@ local LOG_NAME = "writing-log.md"
 local UPDATE_INTERVAL = 60 * 1000 -- ms between log rewrites
 
 local HEADER = {
+  "| Start | End   | Type       | Words | Time | Total |",
+  "|-------|-------|------------|------:|-----:|------:|",
+}
+-- Day tables from before the Total column; upgraded when a row is added
+local OLD_HEADER = {
   "| Start | End   | Type       | Words | Time |",
   "|-------|-------|------------|------:|-----:|",
 }
@@ -53,13 +60,9 @@ local prose = require("config.prose")
 -- Word counts by buffer, kept until the buffer changes: { [buf] = { tick, count } }
 local count_cache = {}
 
---- Words in a buffer, ignoring front matter, comments and markup.
-function M.count_words(buf)
-  local tick = vim.api.nvim_buf_get_changedtick(buf)
-  local cached = count_cache[buf]
-  if cached and cached.tick == tick then return cached.count end
-  local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
-  local _, last = prose.frontmatter_range(buf)
+--- Words in markdown lines, ignoring front matter, comments and markup.
+local function count_lines(lines)
+  local _, last = prose.frontmatter_range_of(lines)
   local text = table.concat(lines, "\n", last and last + 1 or 1)
   text = text:gsub("<!%-%-.-%-%->", " ")
   local count = 0
@@ -67,8 +70,71 @@ function M.count_words(buf)
     -- a letter or digit (or any non-ASCII byte, for accented letters)
     if token:find("[%w\128-\255]") then count = count + 1 end
   end
+  return count
+end
+
+--- Words in a buffer, ignoring front matter, comments and markup.
+function M.count_words(buf)
+  local tick = vim.api.nvim_buf_get_changedtick(buf)
+  local cached = count_cache[buf]
+  if cached and cached.tick == tick then return cached.count end
+  local count = count_lines(vim.api.nvim_buf_get_lines(buf, 0, -1, false))
   count_cache[buf] = { tick = tick, count = count }
   return count
+end
+
+-- Files that aren't open, kept until they change: { [path] = { mtime, type, count } }
+local file_cache = {}
+
+--- Words in all the project's markdown files of a type. Open files count
+--- as they are in the editor (unsaved changes too), others as saved.
+local function project_total(root, type, log)
+  local open = {}
+  for _, buf in ipairs(vim.api.nvim_list_bufs()) do
+    local name = vim.api.nvim_buf_get_name(buf)
+    if name ~= "" and vim.api.nvim_buf_is_loaded(buf) then open[vim.fs.normalize(name)] = buf end
+  end
+  local total = 0
+  local function add_open(buf)
+    local head = vim.api.nvim_buf_get_lines(buf, 0, 50, false)
+    if (prose.detect_lines(head) and "manuscript" or "notes") == type then
+      total = total + M.count_words(buf)
+    end
+  end
+  local skip = function(dir) return not dir:match("^%.") and not dir:match("/%.") and dir ~= "node_modules" end
+  for name, kind in vim.fs.dir(root, { depth = 20, skip = skip }) do
+    local path = root .. "/" .. name
+    if kind == "file" and name:match("%.md$") and path ~= log then
+      local buf = open[path]
+      if buf then
+        add_open(buf)
+        open[path] = nil
+      else
+        local stat = vim.uv.fs_stat(path)
+        local mtime = stat and stat.mtime.sec .. "." .. stat.mtime.nsec
+        local cached = file_cache[path]
+        if not cached or cached.mtime ~= mtime then
+          local ok, lines = pcall(vim.fn.readfile, path)
+          lines = ok and lines or {}
+          cached = {
+            mtime = mtime,
+            type = prose.detect_lines(lines) and "manuscript" or "notes",
+            count = count_lines(lines),
+          }
+          file_cache[path] = cached
+        end
+        if cached.type == type then total = total + cached.count end
+      end
+    end
+  end
+  -- New files that are open but not saved yet
+  for path, buf in pairs(open) do
+    if vim.startswith(path, root .. "/") and path:match("%.md$") and path ~= log
+      and vim.bo[buf].buftype == "" and not vim.uv.fs_stat(path) then
+      add_open(buf)
+    end
+  end
+  return total
 end
 
 local function buf_path(buf)
@@ -199,9 +265,20 @@ local function row_prefix(start_hm, end_hm, type)
   return "| " .. pad(start_hm, 5) .. " | " .. pad(end_hm, 5) .. " | " .. pad(type, 10) .. " |"
 end
 
-local function format_row(start_hm, end_hm, type, words, seconds)
+--- 12345 -> "12,345"
+local function format_count(count)
+  local text = tostring(count)
+  repeat
+    local n
+    text, n = text:gsub("^(-?%d+)(%d%d%d)", "%1,%2")
+  until n == 0
+  return text
+end
+
+local function format_row(start_hm, end_hm, type, words, seconds, total)
   return row_prefix(start_hm, end_hm, type)
-    .. " " .. pad(format_words(words), 5, true) .. " | " .. pad(format_time(seconds), 4, true) .. " |"
+    .. " " .. pad(format_words(words), 5, true) .. " | " .. pad(format_time(seconds), 4, true)
+    .. " | " .. pad(format_count(total), 5, true) .. " |"
 end
 
 -- The log file -------------------------------------------------------------
@@ -251,6 +328,9 @@ local function add_row(row)
     for i = day + 1, #lines do
       if lines[i]:match("^## ") then break end
       if lines[i]:match("^|") then at = i end
+      -- An older table gets the Total column's header
+      if lines[i] == OLD_HEADER[1] then lines[i] = HEADER[1] end
+      if lines[i] == OLD_HEADER[2] then lines[i] = HEADER[2] end
     end
     if at == day then
       table.insert(lines, day + 1, "")
@@ -266,7 +346,8 @@ end
 --- Rewrite the session's row with the current totals.
 local function update_row(end_hm)
   local lines = read_log(session.log)
-  local row = format_row(session.start_hm, end_hm or "…", session.type, words_written(), active_seconds())
+  local row = format_row(session.start_hm, end_hm or "…", session.type, words_written(), active_seconds(),
+    project_total(session.root, session.type, session.log))
   local i = find_row(lines)
   if i then
     lines[i] = row
@@ -309,7 +390,8 @@ local function begin(buf, root)
   for _, b in ipairs(vim.api.nvim_list_bufs()) do
     if vim.api.nvim_buf_is_loaded(b) then track(b) end
   end
-  add_row(format_row(session.start_hm, "…", session.type, 0, 0))
+  add_row(format_row(session.start_hm, "…", session.type, 0, 0,
+    project_total(root, session.type, log)))
 
   session.clock = vim.uv.new_timer()
   session.clock:start(0, M.config.tick * 1000, vim.schedule_wrap(tick))

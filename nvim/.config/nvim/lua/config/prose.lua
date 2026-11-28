@@ -40,29 +40,39 @@ local prose_render = {
   win_options = { concealcursor = { rendered = "n" } },
 }
 
---- First and last line (1-based) of the YAML front matter, if any.
-function M.frontmatter_range(buf)
-  local lines = vim.api.nvim_buf_get_lines(buf, 0, MAX_FRONTMATTER_LINES, false)
+--- First and last line (1-based) of the YAML front matter in `lines`, if any.
+function M.frontmatter_range_of(lines)
   if lines[1] ~= "---" then return nil end
-  for i = 2, #lines do
+  for i = 2, math.min(#lines, MAX_FRONTMATTER_LINES) do
     if lines[i] == "---" or lines[i] == "..." then return 1, i end
   end
   return nil
 end
 
---- Whether the buffer's front matter says `display: prose`.
-function M.detect(buf)
-  if vim.bo[buf].filetype ~= "markdown" then return false end
-  local first, last = M.frontmatter_range(buf)
+--- First and last line (1-based) of the buffer's YAML front matter, if any.
+function M.frontmatter_range(buf)
+  return M.frontmatter_range_of(vim.api.nvim_buf_get_lines(buf, 0, MAX_FRONTMATTER_LINES, false))
+end
+
+--- Whether markdown `lines` have front matter saying `display: prose`
+--- (also for files that aren't open).
+function M.detect_lines(lines)
+  local first, last = M.frontmatter_range_of(lines)
   if not first then return false end
-  for _, line in ipairs(vim.api.nvim_buf_get_lines(buf, first, last - 1, false)) do
-    local value = line:match("^display:%s*(.-)%s*$")
+  for i = first + 1, last - 1 do
+    local value = lines[i]:match("^display:%s*(.-)%s*$")
     if value then
       value = value:gsub("^['\"](.*)['\"]$", "%1")
       return value == "prose"
     end
   end
   return false
+end
+
+--- Whether the buffer's front matter says `display: prose`.
+function M.detect(buf)
+  if vim.bo[buf].filetype ~= "markdown" then return false end
+  return M.detect_lines(vim.api.nvim_buf_get_lines(buf, 0, MAX_FRONTMATTER_LINES, false))
 end
 
 function M.is_prose(buf)
