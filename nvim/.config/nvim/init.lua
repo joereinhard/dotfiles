@@ -1,5 +1,6 @@
 require('config.keymaps')
 require('config.options')
+require('config.spell_curly')
 require('config.autocmds')
 require('config.lazy')
 require('config.prose')
