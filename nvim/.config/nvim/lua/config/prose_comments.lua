@@ -12,18 +12,21 @@
 --
 --   She waited on the platform. <!-- too passive? --> The train was late.
 --
--- In prose buffers:
--- - line comments are hidden completely (no screen rows; Neovim 0.11+
---   `conceal_lines`), with a marker after the anchored phrase, or at the end
---   of the paragraph without an anchor (or if the phrase isn't found)
--- - inline comments are hidden too, but their text still counts when lines
---   wrap (a Neovim limitation), so long ones leave gaps
--- - each comment gets a small dimmed numbered marker (①②…), numbered in
---   order within its paragraph
--- - the current paragraph's comments are listed in the right margin,
---   numbered to match, the one next to the cursor brighter
--- - `:Comments` turns markers and margin notes off (comments fully hidden)
---   and back on
+-- In prose buffers, comments are shown in one of three modes:
+-- - `:CommentsHide` (default): comments are hidden and the cursor and word
+--   motions move past them
+-- - `:CommentsView`: hidden as above, plus markers and margin notes:
+--   - each comment gets a small dimmed numbered marker (①②…), numbered in
+--     order within its paragraph, after the anchored phrase, or at the end
+--     of the paragraph without an anchor (or if the phrase isn't found)
+--   - the current paragraph's comments are listed in the right margin,
+--     numbered to match, the one next to the cursor brighter
+-- - `:CommentsEdit`: comments are shown raw and edited like any other text
+--
+-- When hidden:
+-- - line comments take no screen rows (Neovim 0.11+ `conceal_lines`)
+-- - inline comments' text still counts when lines wrap (a Neovim
+--   limitation), so long ones leave gaps
 -- - in insert mode, the cursor's paragraph shows its comments raw (line
 --   comments reappear under it) for editing
 -- - <leader>ca adds a line comment anchored to the word under the cursor,
@@ -44,8 +47,11 @@ local function marker(i)
   return MARKERS[i] or "•"
 end
 
--- Whether markers and margin notes are shown (toggled by :Comments)
-if vim.g.prose_comments_shown == nil then vim.g.prose_comments_shown = true end
+-- How comments are shown: "hide", "view" or "edit" (set by :CommentsHide,
+-- :CommentsView and :CommentsEdit)
+if vim.g.prose_comments_mode == nil then vim.g.prose_comments_mode = "hide" end
+
+local function editing_raw() return vim.g.prose_comments_mode == "edit" end
 
 local function set_highlights()
   local normal = vim.api.nvim_get_hl(0, { name = "Normal", link = false })
@@ -167,6 +173,7 @@ local function editing_para(buf)
 end
 
 local function is_hidden_line(buf, row)
+  if editing_raw() then return false end
   local note = M.find(buf).line_rows[row]
   if not note then return false end
   local editing = editing_para(buf)
@@ -176,9 +183,9 @@ end
 -- Hide comments, with optional numbered markers
 local function render_text(buf)
   vim.api.nvim_buf_clear_namespace(buf, text_ns, 0, -1)
-  if not prose.is_prose(buf) then return end
+  if not prose.is_prose(buf) or editing_raw() then return end
   local editing = editing_para(buf)
-  local show_markers = vim.g.prose_comments_shown
+  local show_markers = vim.g.prose_comments_mode == "view"
   for _, note in ipairs(M.find(buf).notes) do
     local raw = editing and (note.para or note.row) == editing
     if not raw then
@@ -241,7 +248,7 @@ local function render_margin(buf)
   end
   local win = vim.api.nvim_get_current_win()
   if vim.api.nvim_win_get_buf(win) ~= buf or not prose.is_prose(buf) then return end
-  if not vim.g.prose_comments_shown then return end
+  if vim.g.prose_comments_mode ~= "view" then return end
   local margin_win = right_margin_win(win)
   if not margin_win then return end
   local margin_buf = vim.api.nvim_win_get_buf(margin_win)
@@ -296,6 +303,7 @@ end
 -- direction it was moving. After editing a comment (leaving insert mode on
 -- it), go back to its paragraph.
 local last_row = {}
+
 local function keep_cursor_out(buf, win, back_to_para)
   local row = vim.api.nvim_win_get_cursor(win)[1] - 1
   local prev = last_row[win]
@@ -420,6 +428,7 @@ end
 
 -- Word motions that step over hidden inline comments instead of through them
 local function in_hidden_inline(buf, row, col)
+  if editing_raw() then return false end
   local line
   for _, note in ipairs(M.find(buf).notes) do
     if note.kind == "inline" and note.row == row then
@@ -533,14 +542,22 @@ vim.api.nvim_create_autocmd({
   end,
 })
 
-vim.api.nvim_create_user_command("Comments", function()
-  vim.g.prose_comments_shown = not vim.g.prose_comments_shown
+local function set_mode(mode)
+  vim.g.prose_comments_mode = mode
   for _, win in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
     local b = vim.api.nvim_win_get_buf(win)
     if prose.is_prose(b) then render_text(b) end
   end
   render_margin(vim.api.nvim_get_current_buf())
-  vim.notify("Comments " .. (vim.g.prose_comments_shown and "shown" or "hidden"))
-end, { desc = "Show/hide comment markers and margin notes in prose" })
+  vim.notify("Comments: " .. mode)
+end
+
+for name, spec in pairs({
+  CommentsHide = { "hide", "Hide comments in prose and move past them" },
+  CommentsView = { "view", "Hide comments in prose, with markers and margin notes" },
+  CommentsEdit = { "edit", "Show comments in prose raw, to edit like other text" },
+}) do
+  vim.api.nvim_create_user_command(name, function() set_mode(spec[1]) end, { desc = spec[2] })
+end
 
 return M
