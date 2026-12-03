@@ -304,6 +304,37 @@ end
 -- it), go back to its paragraph.
 local last_row = {}
 
+-- Put the cursor on `row` the way gk/gj would: on its last screen line when
+-- moving up (its first when moving down), at the screen column the cursor
+-- was keeping. `win` must be the current window.
+local function land(buf, win, row, up)
+  local want = vim.fn.winsaveview().curswant
+  local line = vim.api.nvim_buf_get_lines(buf, row, row + 1, false)[1] or ""
+  vim.api.nvim_win_set_cursor(win, { row + 1, up and math.max(#line - 1, 0) or 0 })
+  if want == vim.v.maxcol then
+    vim.cmd("normal! g$")
+    vim.fn.winrestview({ curswant = want }) -- keep sticking to line ends
+  else
+    local info = vim.fn.getwininfo(win)[1]
+    local offset = want % math.max(info.width - info.textoff, 1)
+    vim.cmd("normal! g0")
+    local start, screen_line = vim.fn.wincol(), vim.fn.winline()
+    while vim.fn.wincol() - start < offset do
+      local before = vim.api.nvim_win_get_cursor(win)
+      vim.cmd("normal! l")
+      local now = vim.api.nvim_win_get_cursor(win)
+      if vim.fn.winline() ~= screen_line then
+        vim.api.nvim_win_set_cursor(win, before)
+        break
+      end
+      if now[2] == before[2] then break end
+    end
+    -- On a first screen line the wanted column is the line's own column, so
+    -- keep it for the next move even if this line is too short to reach it
+    if not up then vim.fn.winrestview({ curswant = offset }) end
+  end
+end
+
 local function keep_cursor_out(buf, win, back_to_para)
   local row = vim.api.nvim_win_get_cursor(win)[1] - 1
   local prev = last_row[win]
@@ -328,7 +359,7 @@ local function keep_cursor_out(buf, win, back_to_para)
       end
     end
     if target >= 0 and target < count then
-      vim.api.nvim_win_set_cursor(win, { target + 1, 0 })
+      land(buf, win, target, target < row)
       row = target
     end
   end
