@@ -20,6 +20,14 @@ Loaded by lazy.nvim from this folder (`nvim/.config/nvim/lua/plugins/writing.lua
 - `:WritingEnd` ends it, as do closing its last file and quitting Neovim.
 - `:WritingStatus` shows it; `require("writing").statusline()` gives
   `✎ 0:23 +412` (`⏸` while paused) for a status bar.
+- Stash: `<leader>s` on a visual selection (or `:Stash`) moves the text to
+  `stash.md`, newest first, under a comment saying where and when it came
+  from. The first time, it asks which folder to keep the stash in (the
+  project folder by default); after that it uses the nearest `stash.md`
+  above the file, else any in the project. Undoing it in the file it came from takes it out of
+  the stash again; redo puts it back. The stash (front matter
+  `display: stash`) counts toward neither type, so stashing counts as words
+  removed.
 - Time pauses in another tmux window, when tmux is detached or the
   terminal loses focus (needs tmux `focus-events on`), and after 5 idle
   minutes.
@@ -27,7 +35,8 @@ Loaded by lazy.nvim from this folder (`nvim/.config/nvim/lua/plugins/writing.lua
 Options (`opts`): `tick` (seconds between pause checks, 15), `idle` (seconds
 without a keypress before pausing, 300), `is_manuscript(lines)` (whether a
 file's first lines make it part of the manuscript; default: front matter
-`display: prose`).
+`display: prose`), `is_ignored(lines)` (whether a file counts toward neither
+type; default: front matter `display: stash`).
 
 ## Command line (`writing_log.py`)
 

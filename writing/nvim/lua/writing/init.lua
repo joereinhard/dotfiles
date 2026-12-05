@@ -20,6 +20,7 @@
 -- project's files of the session's type (every prose file for manuscript,
 -- every other markdown file for notes), whether or not they were opened.
 -- Front matter, HTML comments and markup-only tokens (#, -, ***) aren't words.
+-- Files with `display: stash` (config.is_ignored) count toward neither type.
 --
 -- Time: only active time counts. The clock pauses (the session goes on)
 -- when, in tmux, another window is shown, the tmux session isn't attached
@@ -39,14 +40,24 @@ local function frontmatter_end(lines)
   return nil
 end
 
---- Default manuscript check: front matter with `display: prose`.
-local function display_prose(lines)
+--- The front matter's `display` value, or nil.
+local function display_value(lines)
   local last = frontmatter_end(lines)
   for i = 2, (last or 1) - 1 do
     local value = lines[i]:match("^display:%s*(.-)%s*$")
-    if value then return value:gsub("^['\"](.*)['\"]$", "%1") == "prose" end
+    if value then return (value:gsub("^['\"](.*)['\"]$", "%1")) end
   end
-  return false
+end
+
+--- Default manuscript check: front matter with `display: prose`.
+local function display_prose(lines)
+  return display_value(lines) == "prose"
+end
+
+--- Default check for files that aren't counted: front matter with
+--- `display: stash` (see writing.stash).
+local function display_stash(lines)
+  return display_value(lines) == "stash"
 end
 
 M.config = {
@@ -54,10 +65,15 @@ M.config = {
   idle = 5 * 60, -- seconds without a keypress before pausing
   -- Whether a markdown file (its first lines) is part of the manuscript
   is_manuscript = display_prose,
+  -- Whether a markdown file (its first lines) counts toward neither type
+  is_ignored = display_stash,
 }
 
-local function is_manuscript(lines)
-  return M.config.is_manuscript(lines) == true
+--- "manuscript" or "notes" for a markdown file's first lines, or nil for a
+--- file that isn't counted.
+local function file_type(lines)
+  if M.config.is_ignored(lines) == true then return nil end
+  return M.config.is_manuscript(lines) == true and "manuscript" or "notes"
 end
 
 local LOG_NAME = "writing-log.md"
@@ -122,8 +138,7 @@ local function project_total(root, type, log)
   end
   local total = 0
   local function add_open(buf)
-    local head = vim.api.nvim_buf_get_lines(buf, 0, 50, false)
-    if (is_manuscript(head) and "manuscript" or "notes") == type then
+    if file_type(vim.api.nvim_buf_get_lines(buf, 0, 50, false)) == type then
       total = total + M.count_words(buf)
     end
   end
@@ -144,7 +159,7 @@ local function project_total(root, type, log)
           lines = ok and lines or {}
           cached = {
             mtime = mtime,
-            type = is_manuscript(lines) and "manuscript" or "notes",
+            type = file_type(lines),
             count = count_lines(lines),
           }
           file_cache[path] = cached
@@ -169,8 +184,7 @@ local function buf_path(buf)
 end
 
 local function buf_type(buf)
-  local head = vim.api.nvim_buf_get_lines(buf, 0, 50, false)
-  return is_manuscript(head) and "manuscript" or "notes"
+  return file_type(vim.api.nvim_buf_get_lines(buf, 0, 50, false))
 end
 
 --- Whether the buffer is one of the running session's files.
@@ -388,7 +402,7 @@ end
 -- Sessions -----------------------------------------------------------------
 
 --- Folder above `path` holding a writing log, or nil.
-local function find_root(path)
+function M.find_root(path)
   local log = vim.fs.find(LOG_NAME, { upward = true, path = vim.fs.dirname(path) })[1]
   return log and vim.fs.dirname(log)
 end
@@ -442,7 +456,12 @@ function M.start()
     vim.notify("Start a writing session from a saved markdown file", vim.log.levels.WARN)
     return
   end
-  local root = find_root(path)
+  if not buf_type(buf) then
+    vim.notify("This file isn't counted (e.g. the stash); start from another one",
+      vim.log.levels.WARN)
+    return
+  end
+  local root = M.find_root(path)
   if root then return begin(buf, root) end
 
   -- First session in this project: ask where the project starts
@@ -560,6 +579,8 @@ function M.setup(opts)
     group = group,
     callback = function() if session then M.stop() end end,
   })
+
+  require("writing.stash").setup()
 
   vim.api.nvim_create_user_command("WritingStart", M.start, { desc = "Start a writing session" })
   vim.api.nvim_create_user_command("WritingEnd", M.stop, { desc = "End the writing session" })
