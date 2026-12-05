@@ -348,8 +348,56 @@ move = function(buf, stash_path, header, text, sr, sc, er, ec, linewise)
   notify(string.format("Stashed %d word%s", words, words == 1 and "" or "s"))
 end
 
+-- Watching open stashes --------------------------------------------------
+-- A stash open in one Neovim reloads as soon as another (say in another
+-- tmux pane) stashes into it or undoes a stash, without waiting for focus.
+-- A stash buffer with unsaved changes isn't reloaded (no prompt in a pane
+-- you're not in); the usual check on focus asks about it instead.
+
+local watchers = {} -- { [buf] = uv fs_event handle }
+
+local function unwatch(buf)
+  local w = watchers[buf]
+  if not w then return end
+  watchers[buf] = nil
+  w:stop()
+  if not w:is_closing() then w:close() end
+end
+
+local function watch(buf)
+  unwatch(buf)
+  if not vim.api.nvim_buf_is_loaded(buf) or vim.bo[buf].buftype ~= "" then return end
+  local path = vim.api.nvim_buf_get_name(buf)
+  if path == "" or not vim.uv.fs_stat(path) then return end
+  if not is_stash_lines(vim.api.nvim_buf_get_lines(buf, 0, 20, false)) then return end
+  -- Watch its folder rather than the file, which a save can replace
+  local name = vim.fs.basename(path)
+  local handle = vim.uv.new_fs_event()
+  if not handle then return end
+  local pending = false
+  local ok = handle:start(vim.fs.dirname(path), {}, function(err, filename)
+    if err or (filename and vim.fs.basename(filename) ~= name) or pending then return end
+    pending = true
+    -- A moment later, once the write is done (it can come as several events)
+    vim.defer_fn(function()
+      pending = false
+      if watchers[buf] ~= handle or not vim.api.nvim_buf_is_loaded(buf) then return end
+      if not vim.bo[buf].modified then vim.cmd.checktime(buf) end
+    end, 100)
+  end)
+  if ok then watchers[buf] = handle else handle:close() end
+end
+
 function M.setup()
   local group = vim.api.nvim_create_augroup("WritingStash", { clear = true })
+  vim.api.nvim_create_autocmd({ "BufReadPost", "BufWritePost", "BufFilePost" }, {
+    group = group,
+    callback = function(args) watch(args.buf) end,
+  })
+  vim.api.nvim_create_autocmd({ "BufUnload", "BufWipeout" }, {
+    group = group,
+    callback = function(args) unwatch(args.buf) end,
+  })
   vim.api.nvim_create_autocmd("TextChanged", {
     group = group,
     callback = function(args) if records[args.buf] then sync(args.buf) end end,

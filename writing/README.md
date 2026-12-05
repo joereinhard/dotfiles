@@ -27,7 +27,8 @@ Loaded by lazy.nvim from this folder (`nvim/.config/nvim/lua/plugins/writing.lua
   above the file, else any in the project. Undoing it in the file it came from takes it out of
   the stash again; redo puts it back. The stash (front matter
   `display: stash`) counts toward neither type, so stashing counts as words
-  removed.
+  removed. A stash open in another Neovim (say another tmux pane) reloads
+  as soon as it changes, unless it has unsaved changes.
 - Time pauses in another tmux window, when tmux is detached or the
   terminal loses focus (needs tmux `focus-events on`), and after 5 idle
   minutes.
